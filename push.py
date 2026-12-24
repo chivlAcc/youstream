@@ -45,7 +45,7 @@ def normalize_repo_input(raw_input: str, default_owner: str | None) -> tuple[str
             sys.exit(1)
         slug = f"{default_owner}/{cleaned}"
 
-    url = f"https://github.com{slug}.git"
+    url = f"https://github.com/{slug}.git"
     return slug, url
 
 
