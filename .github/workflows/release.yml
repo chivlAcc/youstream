@@ -1,0 +1,88 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        default: v1.0.0
+      fpgstream_tag:
+        description: fpgstream release to embed (empty = latest)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  FPGSTREAM_REPO: ${{ github.repository_owner }}/fpgstream
+  FPGSTREAM_TAG: ${{ inputs.fpgstream_tag }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          rc=0
+          touch src/ffmpeg_bin src/ffmpeg.exe
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu; do
+            rustup target add "$t"
+            cargo check --release --target "$t" || rc=1
+          done
+          exit $rc
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { target: windows-x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - if: matrix.target == 'windows-x86_64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - run: bash scripts/build.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  verify-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-x86_64
+      - run: ./youstream-windows-x86_64.exe --self-test
+
+  release:
+    needs: [build, verify-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          cd dist
+          sha256sum youstream-* > SHA256SUMS.txt
+          echo "Embeds fpgstream (GPL-3.0). Binaries and sources: https://github.com/$FPGSTREAM_REPO/releases" > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" youstream-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" youstream-* SHA256SUMS.txt --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md
+          fi

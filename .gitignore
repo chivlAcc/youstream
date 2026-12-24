@@ -1,0 +1,5 @@
+/target/
+/dist/
+src/ffmpeg_bin
+src/ffmpeg.exe
+/config/
