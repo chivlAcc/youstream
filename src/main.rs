@@ -1305,7 +1305,10 @@ fn parse_settings_from_json_str(raw_text: &str, args: Option<&CliArgs>) -> Resul
         .trim()
         .to_string();
     let device = portable_device(device);
-    validate_device_path(&device)?;
+    // --self-test replaces the camera with a test pattern, so none has to exist.
+    if !args.map_or(false, |a| a.self_test) {
+        validate_device_path(&device)?;
+    }
 
     let fmt = camera
         .and_then(|c| c.get("format"))
@@ -2015,6 +2018,86 @@ fn resolve_youtube_stream_url(args: &CliArgs) -> Result<(String, String)> {
     }
 }
 
+/// Picks the listed DirectShow mode closest to the profile: size first, then FPS, then format.
+/// Returns input options, or None if the camera lists nothing usable.
+fn pick_dshow_mode(bin: &Path, settings: &StreamSettings) -> Option<Vec<String>> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let (_, _, listing) = run_cmd(
+        bin,
+        &["-hide_banner", "-f", "dshow", "-list_options", "true", "-i", settings.device.as_str()],
+    )
+    .ok()?;
+    let want_w: i64 = settings.width.to_string().parse().ok()?;
+    let want_h: i64 = settings.height.to_string().parse().ok()?;
+    let want_fps: f64 = settings.capture_fps.to_string().parse().ok()?;
+    let fps_of = |text: &str| -> Option<f64> {
+        text.split("fps=").nth(1)?.split_whitespace().next()?.parse().ok()
+    };
+
+    let mut best: Option<((i64, i64, bool), Vec<String>)> = None;
+    for line in listing.lines() {
+        let Some((head, max)) = line.split_once(" max s=") else { continue };
+        let (option, value) = if head.contains("vcodec=mjpeg") {
+            ("-vcodec", "mjpeg")
+        } else if let Some(rest) = head.split("pixel_format=").nth(1) {
+            ("-pixel_format", rest.split_whitespace().next().unwrap_or(""))
+        } else {
+            continue;
+        };
+        let size = max.split_whitespace().next().unwrap_or("");
+        let Some((w, h)) = size.split_once('x') else { continue };
+        let (Ok(w), Ok(h)) = (w.parse::<i64>(), h.parse::<i64>()) else { continue };
+        let (Some(low), Some(high)) = (fps_of(head), fps_of(max)) else { continue };
+        if value.is_empty() || low > high {
+            continue;
+        }
+        let fps = want_fps.clamp(low, high);
+        let score = (
+            (w - want_w).abs() + (h - want_h).abs(),
+            ((want_fps - fps).abs() * 100.0) as i64,
+            (value == "mjpeg") != (settings.ffmpeg_input_format == "mjpeg"),
+        );
+        if best.as_ref().map_or(true, |(s, _)| score < *s) {
+            let mode = ["-framerate", &fps.to_string(), "-video_size", size, option, value]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            best = Some((score, mode));
+        }
+    }
+    best.map(|(_, mode)| mode)
+}
+
+/// Runs the real streaming command for one second, with a test pattern in place of the camera.
+fn self_test_pipeline(bin: &Path, args: &CliArgs, caps: &FpgstreamCaps) -> Result<()> {
+    let settings = parse_settings_from_json_str(&default_config_json(bin), Some(args))?;
+    for (target, url) in [(TargetMode::LocalHttp, None), (TargetMode::Youtube, Some("pipe:1"))] {
+        let mut cmd_args = build_fpgstream_args(
+            &settings, target, url, &args.preset, args.threads, caps, "pipe:2", None,
+        )?;
+        let start = cmd_args.iter().position(|a| a == "v4l2" || a == "dshow").map(|i| i - 1);
+        let end = cmd_args.iter().position(|a| *a == settings.device);
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err(StreamError("Self-test could not locate the camera input".into()));
+        };
+        let source = format!(
+            "testsrc2=size={}x{}:rate={}",
+            settings.width, settings.height, settings.capture_fps
+        );
+        cmd_args.splice(start..=end, ["-re", "-f", "lavfi", "-i", source.as_str()].map(String::from));
+        let last = cmd_args.len() - 1;
+        cmd_args.splice(last..last, ["-t", "1"].map(String::from));
+        let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
+        let (code, _, stderr) = run_cmd(bin, &refs)?;
+        if code != 0 {
+            return Err(StreamError(format!("Self-test encode failed (code {}): {}", code, stderr.trim())));
+        }
+    }
+    Ok(())
+}
+
 fn find_ca_bundle() -> Option<String> {
     env::var("SSL_CERT_FILE")
         .ok()
@@ -2040,6 +2123,7 @@ fn build_fpgstream_args(
     threads: u32,
     caps: &FpgstreamCaps,
     progress_target: &str,
+    camera_mode: Option<&[String]>,
 ) -> Result<Vec<String>> {
     let gop = (settings.output_fps * 2).max(2);
 
@@ -2062,7 +2146,6 @@ fn build_fpgstream_args(
         "-nostats".into(),
         "-stats_period".into(), "5".into(),
         "-progress".into(), progress_target.to_string(),
-        "-thread_queue_size".into(), "16".into(),
         "-use_wallclock_as_timestamps".into(), "1".into(),
     ];
 
@@ -2070,6 +2153,11 @@ fn build_fpgstream_args(
         args.extend([
             "-f".into(), "dshow".into(),
             "-rtbufsize".into(), "32M".into(),
+        ]);
+        if let Some(mode) = camera_mode {
+            args.extend_from_slice(mode);
+        } else {
+            args.extend([
             "-framerate".into(), settings.capture_fps.to_string(),
             "-video_size".into(), format!("{}x{}", settings.width, settings.height),
         ]);
@@ -2077,6 +2165,7 @@ fn build_fpgstream_args(
             args.extend(["-vcodec".into(), "mjpeg".into()]);
         } else {
             args.extend(["-pixel_format".into(), settings.ffmpeg_input_format.clone()]);
+        }
         }
         args.extend(["-i".into(), settings.device.clone()]);
     } else {
@@ -2090,7 +2179,6 @@ fn build_fpgstream_args(
     }
 
     args.extend([
-        "-thread_queue_size".into(), "16".into(),
         "-re".into(),
         "-f".into(), "lavfi".into(),
         "-i".into(), "anullsrc=channel_layout=stereo:sample_rate=44100,aformat=sample_fmts=s16".into(),
@@ -3573,6 +3661,11 @@ fn run_streaming_session(
         let prog_port = prog_listener.local_addr()?.port();
         let prog_target = format!("tcp://127.0.0.1:{}", prog_port);
 
+        let camera_mode = pick_dshow_mode(&runtime.bin_path, &settings);
+        if let Some(mode) = &camera_mode {
+            log_msg(&format!("Camera mode: {}", mode.join(" ")));
+        }
+
         let ff_args = build_fpgstream_args(
             &settings,
             args.target,
@@ -3581,6 +3674,7 @@ fn run_streaming_session(
             args.threads,
             caps,
             &prog_target,
+            camera_mode.as_deref(),
         )?;
 
         log_msg(&format!(
@@ -4002,7 +4096,8 @@ fn run() -> Result<i32> {
 
     let runtime = load_fpgstream_runtime(args.fpgstream_bin.as_deref())?;
     if args.self_test {
-        inspect_fpgstream(&runtime.bin_path, args.target, "rtmps", true)?;
+        let caps = inspect_fpgstream(&runtime.bin_path, args.target, "rtmps", true)?;
+        self_test_pipeline(&runtime.bin_path, &args, &caps)?;
         log_msg(&format!("Self-test passed: fpgstream from {}", runtime.source_label));
         return Ok(0);
     }

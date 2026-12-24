@@ -34,8 +34,10 @@ def normalize_repo_input(raw_input: str, default_owner: str | None) -> tuple[str
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
 
-    if cleaned.startswith("https://github.com") or cleaned.startswith("http://github.com"):
+    if cleaned.startswith("https://github.com"):
         slug = cleaned.split("https://github.com", 1)[1]
+    elif cleaned.startswith("http://github.com"):
+        slug = cleaned.split("http://github.com", 1)[1]
     elif "/" in cleaned:
         slug = cleaned
     else:
@@ -45,7 +47,8 @@ def normalize_repo_input(raw_input: str, default_owner: str | None) -> tuple[str
             sys.exit(1)
         slug = f"{default_owner}/{cleaned}"
 
-    url = f"https://github.com/{slug}.git"
+    slug = slug.strip("/")
+    url = f"https://github.com{slug}.git"
     return slug, url
 
 
@@ -100,16 +103,19 @@ def main():
         print("No .git folder found. Initializing new Git repository...")
         run_cmd(["git", "init", "-b", "main"], cwd=repo_dir)
 
-    # 2. Check existing remote URL
+    # 2. Check existing remote URL & auto-repair missing slash from previous bug
     remote_res = run_cmd(["git", "remote", "get-url", "origin"], cwd=repo_dir, check=False)
     current_remote = remote_res.stdout.strip() if remote_res.returncode == 0 else None
 
-    # Ignore incomplete or malformed placeholder remotes
-    if current_remote and (
-        current_remote.rstrip("/") in ("https://github.com", "http://github.com")
-        or current_remote.startswith("https://github.comchivlAcc")
-        or "https://github.com" not in current_remote
-    ):
+    if current_remote and current_remote.startswith("https://github.com") and not current_remote.startswith("https://github.com"):
+        fixed_part = current_remote[len("https://github.com"):]
+        if fixed_part:
+            current_remote = f"https://github.com{fixed_part}"
+            run_cmd(["git", "remote", "set-url", "origin", current_remote], cwd=repo_dir)
+            print(f"[FIXED] Repaired malformed URL -> {current_remote}")
+
+    # Ignore incomplete placeholder remotes
+    if current_remote and current_remote.rstrip("/") in ("https://github.com", "http://github.com"):
         current_remote = None
 
     gh_user = get_gh_username(repo_dir)
@@ -177,4 +183,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
