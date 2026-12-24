@@ -4,6 +4,9 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin
+
+GITHUB_BASE = "https://github.com/"
 
 
 def run_cmd(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
@@ -34,11 +37,15 @@ def normalize_repo_input(raw_input: str, default_owner: str | None) -> tuple[str
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
 
-    if cleaned.startswith("https://github.com"):
-        slug = cleaned.split("https://github.com", 1)[1]
-    elif cleaned.startswith("http://github.com"):
-        slug = cleaned.split("http://github.com", 1)[1]
-    elif "/" in cleaned:
+    # Strip any domain prefix (handles both valid and previously malformed URLs)
+    for prefix in ("https://github.com/", "http://github.com", "https://github.com", "http://github.com"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix):]
+            break
+
+    cleaned = cleaned.strip("/")
+
+    if "/" in cleaned:
         slug = cleaned
     else:
         if not default_owner:
@@ -47,8 +54,7 @@ def normalize_repo_input(raw_input: str, default_owner: str | None) -> tuple[str
             sys.exit(1)
         slug = f"{default_owner}/{cleaned}"
 
-    slug = slug.strip("/")
-    url = f"https://github.com{slug}.git"
+    url = urljoin(GITHUB_BASE, f"{slug}.git")
     return slug, url
 
 
@@ -80,7 +86,7 @@ def ensure_repo_exists_on_github(slug: str, visibility: str | None, cwd: Path):
 
     print(f"Creating {visibility} repository '{slug}' on GitHub...")
     run_cmd(["gh", "repo", "create", slug, f"--{visibility}"], cwd=cwd)
-    print(f"[OK] Created repository: https://github.com{slug}")
+    print(f"[OK] Created repository: {urljoin(GITHUB_BASE, slug)}")
 
 
 def main():
@@ -103,20 +109,18 @@ def main():
         print("No .git folder found. Initializing new Git repository...")
         run_cmd(["git", "init", "-b", "main"], cwd=repo_dir)
 
-    # 2. Check existing remote URL & auto-repair missing slash from previous bug
+    # 2. Check existing remote URL & auto-repair if malformed
     remote_res = run_cmd(["git", "remote", "get-url", "origin"], cwd=repo_dir, check=False)
     current_remote = remote_res.stdout.strip() if remote_res.returncode == 0 else None
 
-    if current_remote and current_remote.startswith("https://github.com") and not current_remote.startswith("https://github.com"):
-        fixed_part = current_remote[len("https://github.com"):]
-        if fixed_part:
-            current_remote = f"https://github.com{fixed_part}"
+    if current_remote:
+        if current_remote.rstrip("/") in ("https://github.com", "http://github.com"):
+            current_remote = None
+        elif current_remote.startswith("https://github.com") and not current_remote.startswith(GITHUB_BASE):
+            fixed_slug = current_remote[len("https://github.com"):].strip("/")
+            current_remote = urljoin(GITHUB_BASE, fixed_slug)
             run_cmd(["git", "remote", "set-url", "origin", current_remote], cwd=repo_dir)
             print(f"[FIXED] Repaired malformed URL -> {current_remote}")
-
-    # Ignore incomplete placeholder remotes
-    if current_remote and current_remote.rstrip("/") in ("https://github.com", "http://github.com"):
-        current_remote = None
 
     gh_user = get_gh_username(repo_dir)
     target_input = args.repo
@@ -178,7 +182,7 @@ def main():
     print(f"Syncing to {slug} ({branch})...")
     run_cmd(["git", "push", "--force", "-u", "origin", branch], cwd=repo_dir)
 
-    print(f"\n[SUCCESS] https://github.com{slug} now matches your local folder 100%.")
+    print(f"\n[SUCCESS] {urljoin(GITHUB_BASE, slug)} now matches your local folder 100%.")
 
 
 if __name__ == "__main__":
